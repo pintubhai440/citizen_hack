@@ -60,12 +60,17 @@ type NonStreamInteraction = Exclude<
   AsyncIterable<unknown>
 >;
 
+function sanitizeEnvKey(val: string | undefined): string {
+  if (!val) return '';
+  return val.trim().replace(/^['"]+|['"]+$/g, '').trim();
+}
+
 async function runInteractionWithFailover(
   agentName: string,
   params: InteractionCreateParam
 ): Promise<NonStreamInteraction> {
-  const primaryKey = process.env.GEMINI_API_KEY?.trim();
-  const backupKey = process.env.GEMINI_API_KEY_BACKUP?.trim();
+  const primaryKey = sanitizeEnvKey(process.env.GEMINI_API_KEY);
+  const backupKey = sanitizeEnvKey(process.env.GEMINI_API_KEY_BACKUP);
 
   if (!primaryKey && !backupKey) {
     throw new Error(
@@ -109,7 +114,9 @@ async function runInteractionWithFailover(
     } catch (err) {
       lastError = err;
       const latencyMs = Date.now() - start;
+      const rawMsg = err instanceof Error ? err.message : String(err);
       const { isRateLimit, retryable } = isRetryableQuotaOrLoadError(err);
+      const isForbidden = rawMsg.includes('403') || rawMsg.includes('PERMISSION_DENIED');
       await recordApiUsage({
         model,
         agent_name: agentName,
@@ -117,11 +124,16 @@ async function runInteractionWithFailover(
         output_tokens: 0,
         total_tokens: 0,
         key_slot: slot,
-        status_code: isRateLimit ? 429 : 500,
+        status_code: isRateLimit ? 429 : isForbidden ? 403 : 500,
         latency_ms: latencyMs,
       });
-      if (retryable && i + 1 < attempts.length) {
+      if ((retryable || isForbidden) && i + 1 < attempts.length) {
         continue;
+      }
+      if (isForbidden) {
+        throw new Error(
+          'Gemini API returned 403 Permission Denied. Check GEMINI_API_KEY in Railway Variables / Secrets (ensure no HTTP referrer restrictions and Generative Language API is enabled).'
+        );
       }
       throw err;
     }
