@@ -46,7 +46,22 @@ export function UsageSetupView({ usage, onRefreshUsage }: UsageSetupViewProps) {
 
   const webhookCurl = `curl -X POST ${window.location.origin}/api/alerts/ingest \\
   -H "Content-Type: application/json" \\
-  -d '{"serviceId":"svc-checkout-gw","faultCode":"ERR_GW_504_POOL_EXHAUSTED","rawLogs":"ERROR [checkout-api-gw] upstream timed out (110) HTTP 504"}'`;
+  -d '{"serviceId":"svc-checkout-gw","faultCode":"ERR_GW_504_POOL_EXHAUSTED","autoRun":true,"rawLogs":"ERROR [checkout-api-gw] upstream timed out (110) HTTP 504"}'`;
+
+  const sdkSnippet = `// Drop-in Express error interceptor for any external Node/TypeScript product
+app.use((err, req, res, next) => {
+  fetch('${window.location.origin}/api/alerts/ingest', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      serviceId: 'svc-checkout-gw',
+      faultCode: err.code || 'ERR_HTTP_500',
+      autoRun: true,
+      rawLogs: err.stack || err.message,
+    }),
+  }).catch(() => {});
+  res.status(500).json({ error: 'Service temporarily degraded; ShiftLeft AIOps alerted.' });
+});`;
 
   return (
     <div className="space-y-6">
@@ -189,10 +204,16 @@ export function UsageSetupView({ usage, onRefreshUsage }: UsageSetupViewProps) {
           </h3>
         </div>
         <p className="text-xs text-slate-600">
-          Any monitoring tool or live pitch script can send alerts directly to `/api/alerts/ingest`. Duplicate alerts for an active signature automatically deduplicate.
+          Any monitoring tool or live pitch script can send alerts directly to `/api/alerts/ingest` (`autoRun: true` executes Agents 1–3 automatically). Duplicate alerts for an active signature automatically deduplicate.
         </p>
         <pre className="p-3.5 rounded-lg bg-slate-900 text-slate-100 text-xs font-mono overflow-x-auto">
           {webhookCurl}
+        </pre>
+        <div className="pt-1 text-xs font-medium text-slate-700">
+          Drop-in Product SDK Middleware (Express / Node.js)
+        </div>
+        <pre className="p-3.5 rounded-lg bg-slate-900 text-slate-100 text-xs font-mono overflow-x-auto">
+          {sdkSnippet}
         </pre>
       </div>
 

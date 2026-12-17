@@ -165,3 +165,71 @@ export interface FaultScenarioPreset {
   riskPolicy: RiskPolicy;
   rawLogs: string;
 }
+
+export interface SandboxProduct {
+  id: string;
+  sku: string;
+  name: string;
+  category: string;
+  priceUsd: number;
+  stock: number;
+  imageKey: 'keyboard' | 'headphones' | 'pourover';
+}
+
+export interface SandboxOrder {
+  orderNumber: string;
+  customerName: string;
+  customerEmail: string;
+  items: Array<{ productId: string; name: string; quantity: number; priceUsd: number }>;
+  totalUsd: number;
+  status: 'CONFIRMED';
+  latencyMs: number;
+  createdAt: string;
+}
+
+export interface SandboxTelemetryLog {
+  id: string;
+  timestamp: string;
+  method: string;
+  path: string;
+  httpStatus: number;
+  serviceId: string;
+  faultCode: string | null;
+  latencyMs: number;
+  message: string;
+  autoTriggeredTicket: boolean;
+}
+
+export interface SandboxRuntimeSnapshot {
+  autoHealEnabled: boolean;
+  overallStatus: 'healthy' | 'degraded' | 'down';
+  checkoutPool: {
+    activeSlots: number;
+    maxSlots: number;
+    leakedHandles: string[];
+  };
+  redisCache: {
+    usedMb: number;
+    maxMb: number;
+    staleKeysCount: number;
+  };
+  orderDb: {
+    locked: boolean;
+    blockingPid: number | null;
+    lockedTable: string | null;
+  };
+  paymentAuth: {
+    expectedVersion: string;
+    activeVersion: string;
+    drifted: boolean;
+  };
+  batchWorker: {
+    stalled: boolean;
+    stalledJobId: string | null;
+    queuedSettlements: number;
+  };
+  products: SandboxProduct[];
+  recentOrders: SandboxOrder[];
+  recentRequests: SandboxTelemetryLog[];
+}
+

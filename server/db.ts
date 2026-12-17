@@ -489,3 +489,23 @@ export async function getUsageSummary(): Promise<UsageMetricsSummary> {
     recentCalls: rows.slice(0, 20),
   };
 }
+
+export async function resetDemoWorkspace(): Promise<void> {
+  const initialServices = getInitialServices();
+  const sb = getSupabase();
+  if (sb) {
+    await sb.from('audit_logs').delete().neq('id', -1);
+    await sb.from('tickets').delete().neq('id', '');
+    await sb.from('services').upsert(initialServices);
+    return;
+  }
+
+  const store = readLocalStore();
+  store.tickets = [];
+  store.auditLogs = [];
+  store.services = initialServices;
+  store.nextAuditId = 1;
+  store.nextTicketSeq = 1001;
+  writeLocalStore(store);
+}
+

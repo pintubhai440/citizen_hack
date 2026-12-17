@@ -24,11 +24,26 @@ import {
   getTickets,
   getUsageSummary,
   insertSop,
+  resetDemoWorkspace,
   updateService,
   updateTicket,
 } from './server/db.ts';
+import {
+  executeSandboxRecovery,
+  getSandboxOpsToken,
+  getSandboxServiceHealth,
+  getSandboxSnapshot,
+  injectSandboxRuntimeFault,
+  isSandboxAutoHealEnabled,
+  processSandboxCheckout,
+  recordSandboxRequestLog,
+  resetSandboxState,
+  setSandboxAutoHeal,
+} from './server/sandboxProduct.ts';
 import { FAULT_SCENARIOS } from './server/seed.ts';
 import type { IncidentTicket, SopRunbook } from './src/types.ts';
+
+const activeBackgroundPipelines = new Set<string>();
 
 async function startServer() {
   const app = express();
@@ -166,6 +181,108 @@ async function startServer() {
     return { ticket: created, deduplicated: false };
   }
 
+  async function runAutoTriagePipelineInBackground(ticketId: string): Promise<void> {
+    if (activeBackgroundPipelines.has(ticketId)) return;
+    activeBackgroundPipelines.add(ticketId);
+    try {
+      const ticket = await getTicketById(ticketId);
+      if (!ticket || ticket.status !== 'OPEN') return;
+
+      const diagnosis = await runLogAnalyzerAgent(ticket);
+      const [t1] = await Promise.all([
+        updateTicket(ticket.id, {
+          status: 'ANALYZING',
+          severity: diagnosis.severity,
+          agent1_diagnosis: diagnosis,
+        }),
+        appendAuditLog({
+          ticket_id: ticket.id,
+          actor: 'Agent 1 (Log Analyzer)',
+          action_type: 'ROOT_CAUSE_DIAGNOSED',
+          summary: `Diagnosed ${diagnosis.errorCategory} (${diagnosis.confidence}% confidence): ${diagnosis.rootCause}`,
+          metadata: { durationMs: diagnosis.durationMs, severity: diagnosis.severity, autoSdk: true },
+        }),
+      ]);
+
+      const sopMatch = await runSopRetrievalAgent(t1 ?? ticket, diagnosis);
+      const [t2] = await Promise.all([
+        updateTicket(ticket.id, {
+          status: 'SOP_RETRIEVED',
+          agent2_sop_match: sopMatch,
+        }),
+        appendAuditLog({
+          ticket_id: ticket.id,
+          actor: 'Agent 2 (SOP RAG)',
+          action_type: sopMatch.matched ? 'SOP_MATCHED' : 'NO_SOP_MATCH',
+          summary: sopMatch.matched
+            ? `Cited ${sopMatch.sopCode} Page ${sopMatch.pageNumber} (${sopMatch.sectionRef}) · Policy: ${sopMatch.riskPolicy}`
+            : 'No matching SOP runbook found; flagged for human L2 escalation.',
+          metadata: {
+            sopCode: sopMatch.sopCode,
+            pageNumber: sopMatch.pageNumber,
+            riskPolicy: sopMatch.riskPolicy,
+            durationMs: sopMatch.durationMs,
+            autoSdk: true,
+          },
+        }),
+      ]);
+
+      const { remediation, healthProbe } = await runRemediationAgent(
+        t2 ?? ticket,
+        diagnosis,
+        sopMatch
+      );
+
+      let nextStatus: IncidentTicket['status'] = 'RESOLVED';
+      let resolutionMode: IncidentTicket['resolution_mode'] = 'AUTO_HEALED';
+      let resolvedAt: string | null = new Date().toISOString();
+      let resolutionSeconds: number | null = Number(
+        ((Date.now() - new Date(ticket.created_at).getTime()) / 1000).toFixed(2)
+      );
+
+      if (remediation.executionStatus === 'AWAITING_HITL_APPROVAL') {
+        nextStatus = 'PENDING_APPROVAL';
+        resolutionMode = null;
+        resolvedAt = null;
+        resolutionSeconds = null;
+      } else if (remediation.executionStatus === 'ESCALATED_NO_SOP') {
+        nextStatus = 'ESCALATED';
+        resolutionMode = 'MANUAL_ESCALATED';
+      }
+
+      await Promise.all([
+        updateTicket(ticket.id, {
+          status: nextStatus,
+          agent3_remediation: remediation,
+          health_probe: healthProbe,
+          resolution_mode: resolutionMode,
+          resolved_at: resolvedAt,
+          resolution_seconds: resolutionSeconds,
+        }),
+        appendAuditLog({
+          ticket_id: ticket.id,
+          actor: 'Agent 3 (Remediation)',
+          action_type: remediation.executionStatus,
+          summary: remediation.commandSummary,
+          metadata: {
+            healthVerified: healthProbe?.verifiedHealthy ?? false,
+            resolutionSeconds,
+            autoSdk: true,
+          },
+        }),
+      ]);
+    } catch (err) {
+      await appendAuditLog({
+        ticket_id: ticketId,
+        actor: 'Auto-Triage Runner',
+        action_type: 'PIPELINE_ERROR',
+        summary: err instanceof Error ? err.message : 'Background triage pipeline error',
+      });
+    } finally {
+      activeBackgroundPipelines.delete(ticketId);
+    }
+  }
+
   // Trigger a preset fault or custom fault on a live microservice
   app.post('/api/services/:id/fault', async (req, res) => {
     try {
@@ -185,6 +302,9 @@ async function startServer() {
       const faultSummary =
         body.summary?.trim() || preset?.summary || 'Custom simulated service anomaly.';
       const rawLogs = body.rawLogs?.trim() || preset?.rawLogs || 'ERROR [service] Unexpected fault';
+
+      // Break the actual live sandbox runtime resource so /shop reflects the real failure too
+      injectSandboxRuntimeFault(serviceId, faultCode);
 
       const result = await ingestAlertAndCreateOrDeduplicate({
         serviceId,
@@ -209,6 +329,7 @@ async function startServer() {
         summary?: string;
         rawLogs?: string;
         severity?: string;
+        autoRun?: boolean;
       };
 
       if (!body.serviceId || !body.rawLogs?.trim()) {
@@ -225,9 +346,196 @@ async function startServer() {
         source: 'Webhook Alert',
       });
 
+      if (body.autoRun && !result.deduplicated) {
+        void runAutoTriagePipelineInBackground(result.ticket.id);
+      }
+
       res.status(201).json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Webhook ingest failed' });
+    }
+  });
+
+  // ============================================================
+  // LIVE TARGET COMMERCE SANDBOX (/shop) & PROTECTED OPS ROUTES
+  // ============================================================
+
+  app.get('/api/sandbox/state', (_req, res) => {
+    res.json(getSandboxSnapshot());
+  });
+
+  app.get('/api/sandbox/health', (req, res) => {
+    const serviceId = String(req.query.serviceId || 'svc-checkout-gw');
+    const health = getSandboxServiceHealth(serviceId);
+    res.status(health.httpStatus).json(health);
+  });
+
+  app.post('/api/sandbox/auto-heal', (req, res) => {
+    const enabled = Boolean((req.body as { enabled?: boolean })?.enabled);
+    setSandboxAutoHeal(enabled);
+    res.json({ autoHealEnabled: isSandboxAutoHealEnabled() });
+  });
+
+  // Break a real runtime resource inside the Sandbox Storefront (without pre-creating a ticket,
+  // OR optionally triggering immediate alert—leaving ticket creation to real customer traffic!)
+  app.post('/api/sandbox/fault', async (req, res) => {
+    try {
+      const body = req.body as { serviceId?: string; faultCode?: string };
+      const serviceId = body.serviceId || 'svc-checkout-gw';
+      const injected = injectSandboxRuntimeFault(serviceId, body.faultCode);
+      const isCritical = injected.httpStatus === 504 || injected.httpStatus === 423 || injected.httpStatus === 401;
+
+      await updateService(serviceId, {
+        status: isCritical ? 'down' : 'degraded',
+        latency_ms: isCritical ? 5012 : 1840,
+        error_rate: isCritical ? 98.4 : 42.5,
+        active_fault_code: injected.faultCode,
+        active_fault_summary: injected.faultSummary,
+        last_checked_at: new Date().toISOString(),
+      });
+
+      recordSandboxRequestLog({
+        method: 'POST',
+        path: '/api/sandbox/fault',
+        httpStatus: injected.httpStatus,
+        serviceId,
+        faultCode: injected.faultCode,
+        latencyMs: 3,
+        message: injected.faultSummary,
+        autoTriggeredTicket: false,
+      });
+
+      res.status(200).json({ ok: true, ...injected, snapshot: getSandboxSnapshot() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inject sandbox fault' });
+    }
+  });
+
+  // Live Customer Checkout API wrapped with ShiftLeft SDK Auto-Error Middleware
+  app.post('/api/sandbox/checkout', async (req, res) => {
+    const body = req.body as {
+      customerName?: string;
+      customerEmail?: string;
+      items?: Array<{ productId: string; quantity: number }>;
+    };
+
+    const customerName = body.customerName?.trim() || 'Guest Shopper';
+    const customerEmail = body.customerEmail?.trim() || 'shopper@nordiccommerce.dev';
+    const items = Array.isArray(body.items) && body.items.length > 0
+      ? body.items
+      : [{ productId: 'prod-kbd-65', quantity: 1 }];
+
+    const result = processSandboxCheckout({ customerName, customerEmail, items });
+
+    if (result.ok) {
+      recordSandboxRequestLog({
+        method: 'POST',
+        path: '/api/sandbox/checkout',
+        httpStatus: 201,
+        serviceId: 'svc-checkout-gw',
+        faultCode: null,
+        latencyMs: result.order.latencyMs,
+        message: `Order ${result.order.orderNumber} confirmed ($${result.order.totalUsd})`,
+        autoTriggeredTicket: false,
+      });
+      res.status(201).json({ ok: true, order: result.order, snapshot: getSandboxSnapshot() });
+      return;
+    }
+
+    // ShiftLeft SDK Middleware intercepts the real HTTP failure automatically!
+    let createdTicketNumber: string | null = null;
+    let ticketId: string | null = null;
+    let autoHealDispatched = false;
+
+    if (result.httpStatus >= 401) {
+      try {
+        const ingested = await ingestAlertAndCreateOrDeduplicate({
+          serviceId: result.serviceId,
+          faultCode: result.faultCode,
+          faultSummary: result.faultSummary,
+          rawLogs: result.rawLogs,
+          source: 'ShiftLeft SDK Middleware',
+        });
+        createdTicketNumber = ingested.ticket.ticket_number;
+        ticketId = ingested.ticket.id;
+
+        if (isSandboxAutoHealEnabled() && !ingested.deduplicated) {
+          autoHealDispatched = true;
+          void runAutoTriagePipelineInBackground(ingested.ticket.id);
+        }
+      } catch {
+        // Storefront still returns the genuine failure response
+      }
+    }
+
+    recordSandboxRequestLog({
+      method: 'POST',
+      path: '/api/sandbox/checkout',
+      httpStatus: result.httpStatus,
+      serviceId: result.serviceId,
+      faultCode: result.faultCode,
+      latencyMs: result.latencyMs,
+      message: result.faultSummary,
+      autoTriggeredTicket: Boolean(createdTicketNumber),
+    });
+
+    res.status(result.httpStatus).json({
+      ok: false,
+      httpStatus: result.httpStatus,
+      serviceId: result.serviceId,
+      faultCode: result.faultCode,
+      error: result.faultSummary,
+      sdkIntercepted: true,
+      ticketNumber: createdTicketNumber,
+      ticketId,
+      autoHealDispatched,
+      snapshot: getSandboxSnapshot(),
+    });
+  });
+
+  // Protected Ops Endpoint — ONLY callable by Agent 3 with server-side SANDBOX_OPS_SECRET
+  app.post('/api/sandbox/recover', (req, res) => {
+    const provided = req.header('x-shiftleft-ops-token') || '';
+    const expected = getSandboxOpsToken();
+    const providedBuf = Buffer.from(provided);
+    const expectedBuf = Buffer.from(expected);
+
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      res.status(403).json({ error: 'Unauthorized: valid x-shiftleft-ops-token required.' });
+      return;
+    }
+
+    const body = req.body as { serviceId?: string; actionId?: string };
+    if (!body.serviceId || !body.actionId) {
+      res.status(400).json({ error: 'serviceId and actionId are required.' });
+      return;
+    }
+
+    const recovery = executeSandboxRecovery(body.serviceId, body.actionId);
+    recordSandboxRequestLog({
+      method: 'POST',
+      path: '/api/sandbox/recover',
+      httpStatus: recovery.ok ? 200 : 400,
+      serviceId: body.serviceId,
+      faultCode: null,
+      latencyMs: recovery.restoredLatencyMs,
+      message: recovery.effect,
+      autoTriggeredTicket: false,
+    });
+    res.status(recovery.ok ? 200 : 400).json(recovery);
+  });
+
+  // Clear stuck test tickets & restore clean healthy baseline for live hackathon pitches
+  app.post('/api/demo/reset', async (_req, res) => {
+    try {
+      resetSandboxState();
+      await resetDemoWorkspace();
+      res.json({ ok: true, message: 'Workspace reset to healthy baseline (SOPs & API usage preserved).' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Demo reset failed' });
     }
   });
 

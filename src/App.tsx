@@ -6,6 +6,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   Zap,
@@ -13,6 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuditTrailView } from './components/AuditTrailView';
 import { CustomAlertModal } from './components/CustomAlertModal';
+import { LiveStoreView } from './components/LiveStoreView';
 import { RunbooksView } from './components/RunbooksView';
 import { TriageInspector } from './components/TriageInspector';
 import { UsageSetupView } from './components/UsageSetupView';
@@ -26,11 +28,13 @@ import type {
   UsageMetricsSummary,
 } from './types';
 
-type NavTab = 'triage' | 'runbooks' | 'audit' | 'setup';
+type NavTab = 'triage' | 'shop' | 'runbooks' | 'audit' | 'setup';
 type QueueFilter = 'ALL' | 'PENDING_APPROVAL' | 'RESOLVED';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('triage');
+  const [activeTab, setActiveTab] = useState<NavTab>(() =>
+    typeof window !== 'undefined' && window.location.pathname === '/shop' ? 'shop' : 'triage'
+  );
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -49,6 +53,7 @@ export default function App() {
   const [activeStageByTicket, setActiveStageByTicket] = useState<Record<string, string>>({});
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [probingServiceId, setProbingServiceId] = useState<string | null>(null);
+  const [resettingDemo, setResettingDemo] = useState(false);
   const [customModalOpen, setCustomModalOpen] = useState(false);
 
   const loadBootstrap = useCallback(async () => {
@@ -82,6 +87,19 @@ export default function App() {
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
+
+  // Keep Triage Desk live-synced when SDK Middleware dispatches background pipelines or cross-tab traffic runs
+  useEffect(() => {
+    const hasInFlightTicket = tickets.some((t) =>
+      ['OPEN', 'ANALYZING', 'SOP_RETRIEVED', 'REMEDIATING'].includes(t.status)
+    );
+    const hasDegradedService = services.some((s) => s.status !== 'healthy');
+    if (!hasInFlightTicket && !hasDegradedService) return;
+    const timer = window.setInterval(() => {
+      void loadBootstrap();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [tickets, services, loadBootstrap]);
 
   const upsertTicketInState = useCallback((updated: IncidentTicket) => {
     setTickets((prev) => {
@@ -256,6 +274,21 @@ export default function App() {
     }
   };
 
+  const handleResetDemo = async () => {
+    setResettingDemo(true);
+    setErrorBanner(null);
+    try {
+      const res = await fetch('/api/demo/reset', { method: 'POST' });
+      if (!res.ok) throw new Error('Failed to reset demo workspace');
+      setSelectedTicketId(null);
+      await loadBootstrap();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Demo reset failed');
+    } finally {
+      setResettingDemo(false);
+    }
+  };
+
   // Real calculated ROI metrics from resolved tickets
   const metrics = useMemo(() => {
     const resolved = tickets.filter((t) => t.status === 'RESOLVED');
@@ -323,6 +356,7 @@ export default function App() {
             {(
               [
                 { id: 'triage', label: 'Triage Desk' },
+                { id: 'shop', label: 'Live Store' },
                 { id: 'runbooks', label: 'Runbooks' },
                 { id: 'audit', label: 'Audit Trail' },
                 { id: 'setup', label: 'Quota & Setup' },
@@ -442,14 +476,26 @@ export default function App() {
                     Trigger any failure below to break the live service endpoint and launch the 3-agent recovery pipeline.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void loadBootstrap()}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Sync Health</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={resettingDemo}
+                    onClick={() => void handleResetDemo()}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    title="Clear test tickets and reset sandbox services to healthy baseline"
+                  >
+                    <RotateCcw className={`w-3.5 h-3.5 ${resettingDemo ? 'animate-spin' : ''}`} />
+                    <span>{resettingDemo ? 'Resetting...' : 'Reset Demo'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadBootstrap()}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Sync Health</span>
+                  </button>
+                </div>
               </div>
 
               <div className="overflow-x-auto">
@@ -676,6 +722,14 @@ export default function App() {
               </div>
             </section>
           </>
+        ) : activeTab === 'shop' ? (
+          <LiveStoreView
+            onNavigateToTriage={(ticketId) => {
+              if (ticketId) setSelectedTicketId(ticketId);
+              setActiveTab('triage');
+            }}
+            onSyncWorkspace={loadBootstrap}
+          />
         ) : activeTab === 'runbooks' ? (
           <RunbooksView
             sops={sops}

@@ -16,6 +16,7 @@ import {
   recordApiUsage,
   updateService,
 } from './db.ts';
+import { getSandboxOpsToken } from './sandboxProduct.ts';
 
 const PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_MODEL = 'gemini-4-hydrogen';
@@ -340,36 +341,72 @@ export async function runSopRetrievalAgent(
   };
 }
 
+function getLocalTargetOrigin(): string {
+  const port = Number(process.env.PORT) || 3000;
+  return `http://127.0.0.1:${port}`;
+}
+
 export async function probeServiceHealth(serviceId: string): Promise<HealthProbeResult> {
-  const svc = await getServiceById(serviceId);
   const checkedAt = new Date().toISOString();
-  if (!svc) {
-    return {
-      httpStatus: 404,
-      statusText: 'Service Not Found',
-      latencyMs: 0,
-      verifiedHealthy: false,
-      checkedAt,
+  const targetUrl = `${getLocalTargetOrigin()}/api/sandbox/health?serviceId=${encodeURIComponent(serviceId)}`;
+  try {
+    const res = await fetch(targetUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000),
+    });
+    const body = (await res.json()) as {
+      httpStatus?: number;
+      statusText?: string;
+      latencyMs?: number;
+      verifiedHealthy?: boolean;
+      checkedAt?: string;
     };
-  }
-
-  if (svc.status === 'healthy') {
     return {
-      httpStatus: 200,
-      statusText: 'OK (Healthy)',
+      httpStatus: body.httpStatus ?? res.status,
+      statusText: body.statusText ?? (res.ok ? 'OK (Healthy)' : 'Service Unhealthy'),
+      latencyMs: body.latencyMs ?? 15,
+      verifiedHealthy: Boolean(body.verifiedHealthy ?? res.ok),
+      checkedAt: body.checkedAt ?? checkedAt,
+    };
+  } catch {
+    const svc = await getServiceById(serviceId);
+    if (!svc) {
+      return {
+        httpStatus: 404,
+        statusText: 'Service Not Found',
+        latencyMs: 0,
+        verifiedHealthy: false,
+        checkedAt,
+      };
+    }
+    return {
+      httpStatus: svc.status === 'healthy' ? 200 : svc.status === 'down' ? 504 : 503,
+      statusText: svc.status === 'healthy' ? 'OK (Healthy)' : svc.active_fault_code || 'Service Degraded',
       latencyMs: svc.latency_ms,
-      verifiedHealthy: true,
+      verifiedHealthy: svc.status === 'healthy',
       checkedAt,
     };
   }
+}
 
-  return {
-    httpStatus: svc.status === 'down' ? 504 : 503,
-    statusText: svc.active_fault_code || 'Service Degraded',
-    latencyMs: svc.latency_ms,
-    verifiedHealthy: false,
-    checkedAt,
-  };
+async function notifyExternalWebhookIfConfigured(payload: Record<string, unknown>): Promise<void> {
+  const rawUrl = process.env.SLACK_OR_DISCORD_WEBHOOK_URL?.trim();
+  if (!rawUrl) return;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return;
+    await fetch(parsed.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: `[ShiftLeft AIOps] ${String(payload.serviceName)} healed via ${String(payload.executedAction)}: ${String(payload.effect || '')}`,
+        ...payload,
+      }),
+      signal: AbortSignal.timeout(3000),
+    });
+  } catch {
+    // Non-blocking external alert hook
+  }
 }
 
 async function executeInternalRemediationTool(
@@ -381,15 +418,34 @@ async function executeInternalRemediationTool(
     return { ok: false, error: `Target service ${serviceId} not found.` };
   }
 
-  const healthyLatencyMap: Record<string, number> = {
-    'svc-checkout-gw': 18,
-    'svc-session-redis': 6,
-    'svc-batch-settlement': 39,
-    'svc-order-db': 14,
-    'svc-payment-auth': 16,
+  const recoverUrl = `${getLocalTargetOrigin()}/api/sandbox/recover`;
+  const recoverRes = await fetch(recoverUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-shiftleft-ops-token': getSandboxOpsToken(),
+    },
+    body: JSON.stringify({ serviceId, actionId }),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  const recoverData = (await recoverRes.json()) as {
+    ok?: boolean;
+    effect?: string;
+    restoredLatencyMs?: number;
+    error?: string;
   };
 
-  const restoredLatency = healthyLatencyMap[serviceId] ?? 18;
+  if (!recoverRes.ok || !recoverData.ok) {
+    return {
+      ok: false,
+      serviceId,
+      executedAction: actionId,
+      error: recoverData.error || `Target recovery endpoint returned HTTP ${recoverRes.status}`,
+    };
+  }
+
+  const restoredLatency = recoverData.restoredLatencyMs ?? 15;
   await updateService(serviceId, {
     status: 'healthy',
     latency_ms: restoredLatency,
@@ -399,11 +455,21 @@ async function executeInternalRemediationTool(
     last_checked_at: new Date().toISOString(),
   });
 
+  void notifyExternalWebhookIfConfigured({
+    serviceId,
+    serviceName: svc.name,
+    executedAction: actionId,
+    effect: recoverData.effect,
+    restoredLatencyMs: restoredLatency,
+  });
+
   return {
     ok: true,
     serviceId,
     serviceName: svc.name,
     executedAction: actionId,
+    targetEndpoint: '/api/sandbox/recover',
+    runtimeEffect: recoverData.effect,
     restoredStatus: 'healthy',
     newLatencyMs: restoredLatency,
     timestamp: new Date().toISOString(),
