@@ -240,21 +240,21 @@ async function startServer() {
         return;
       }
 
-      await updateTicket(ticket.id, { status: 'ANALYZING' });
       const diagnosis = await runLogAnalyzerAgent(ticket);
-      const updated = await updateTicket(ticket.id, {
-        status: 'ANALYZING',
-        severity: diagnosis.severity,
-        agent1_diagnosis: diagnosis,
-      });
-
-      await appendAuditLog({
-        ticket_id: ticket.id,
-        actor: 'Agent 1 (Log Analyzer)',
-        action_type: 'ROOT_CAUSE_DIAGNOSED',
-        summary: `Diagnosed ${diagnosis.errorCategory} (${diagnosis.confidence}% confidence): ${diagnosis.rootCause}`,
-        metadata: { durationMs: diagnosis.durationMs, severity: diagnosis.severity },
-      });
+      const [updated] = await Promise.all([
+        updateTicket(ticket.id, {
+          status: 'ANALYZING',
+          severity: diagnosis.severity,
+          agent1_diagnosis: diagnosis,
+        }),
+        appendAuditLog({
+          ticket_id: ticket.id,
+          actor: 'Agent 1 (Log Analyzer)',
+          action_type: 'ROOT_CAUSE_DIAGNOSED',
+          summary: `Diagnosed ${diagnosis.errorCategory} (${diagnosis.confidence}% confidence): ${diagnosis.rootCause}`,
+          metadata: { durationMs: diagnosis.durationMs, severity: diagnosis.severity },
+        }),
+      ]);
 
       res.json({ ticket: updated, diagnosis });
     } catch (err) {
@@ -276,25 +276,26 @@ async function startServer() {
       }
 
       const sopMatch = await runSopRetrievalAgent(ticket, ticket.agent1_diagnosis);
-      const updated = await updateTicket(ticket.id, {
-        status: 'SOP_RETRIEVED',
-        agent2_sop_match: sopMatch,
-      });
-
-      await appendAuditLog({
-        ticket_id: ticket.id,
-        actor: 'Agent 2 (SOP RAG)',
-        action_type: sopMatch.matched ? 'SOP_MATCHED' : 'NO_SOP_MATCH',
-        summary: sopMatch.matched
-          ? `Cited ${sopMatch.sopCode} Page ${sopMatch.pageNumber} (${sopMatch.sectionRef}) · Policy: ${sopMatch.riskPolicy}`
-          : 'No matching SOP runbook found; flagged for human L2 escalation.',
-        metadata: {
-          sopCode: sopMatch.sopCode,
-          pageNumber: sopMatch.pageNumber,
-          riskPolicy: sopMatch.riskPolicy,
-          durationMs: sopMatch.durationMs,
-        },
-      });
+      const [updated] = await Promise.all([
+        updateTicket(ticket.id, {
+          status: 'SOP_RETRIEVED',
+          agent2_sop_match: sopMatch,
+        }),
+        appendAuditLog({
+          ticket_id: ticket.id,
+          actor: 'Agent 2 (SOP RAG)',
+          action_type: sopMatch.matched ? 'SOP_MATCHED' : 'NO_SOP_MATCH',
+          summary: sopMatch.matched
+            ? `Cited ${sopMatch.sopCode} Page ${sopMatch.pageNumber} (${sopMatch.sectionRef}) · Policy: ${sopMatch.riskPolicy}`
+            : 'No matching SOP runbook found; flagged for human L2 escalation.',
+          metadata: {
+            sopCode: sopMatch.sopCode,
+            pageNumber: sopMatch.pageNumber,
+            riskPolicy: sopMatch.riskPolicy,
+            durationMs: sopMatch.durationMs,
+          },
+        }),
+      ]);
 
       res.json({ ticket: updated, sopMatch });
     } catch (err) {

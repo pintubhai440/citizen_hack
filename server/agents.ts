@@ -17,12 +17,16 @@ import {
   updateService,
 } from './db.ts';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+const PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_MODEL = 'gemini-4-hydrogen';
 
 function createGeminiClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: {
+      timeout: 20000,
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
   });
 }
 
@@ -43,9 +47,11 @@ function extractTokens(interaction: unknown): {
   return { inputTokens, outputTokens, totalTokens };
 }
 
-function isRateLimitError(err: unknown): boolean {
+function isRetryableQuotaOrLoadError(err: unknown): { isRateLimit: boolean; retryable: boolean } {
   const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+  const isRateLimit = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+  const isOverloaded = msg.includes('503') || msg.includes('high demand') || msg.includes('UNAVAILABLE');
+  return { isRateLimit, retryable: isRateLimit || isOverloaded };
 }
 
 type InteractionCreateParam = Parameters<GoogleGenAI['interactions']['create']>[0];
@@ -67,21 +73,30 @@ async function runInteractionWithFailover(
     );
   }
 
-  const attempts: Array<{ slot: 'primary' | 'backup'; key: string }> = [];
-  if (primaryKey) attempts.push({ slot: 'primary', key: primaryKey });
-  if (backupKey && backupKey !== primaryKey) attempts.push({ slot: 'backup', key: backupKey });
+  const attempts: Array<{ slot: 'primary' | 'backup'; key: string; model: string }> = [];
+  if (primaryKey) attempts.push({ slot: 'primary', key: primaryKey, model: PRIMARY_MODEL });
+  if (backupKey && backupKey !== primaryKey) {
+    attempts.push({ slot: 'backup', key: backupKey, model: PRIMARY_MODEL });
+  }
+  if (primaryKey) attempts.push({ slot: 'primary', key: primaryKey, model: FALLBACK_MODEL });
 
   let lastError: unknown;
   for (let i = 0; i < attempts.length; i++) {
-    const { slot, key } = attempts[i];
+    const { slot, key, model } = attempts[i];
     const start = Date.now();
     try {
       const ai = createGeminiClient(key);
-      const interaction = (await ai.interactions.create(params)) as NonStreamInteraction;
+      const interaction = (await ai.interactions.create({
+        ...(params as Record<string, unknown>),
+        model,
+        generation_config: {
+          thinking_level: model === PRIMARY_MODEL ? 'minimal' : 'low',
+        },
+      } as InteractionCreateParam)) as NonStreamInteraction;
       const latencyMs = Date.now() - start;
       const tokens = extractTokens(interaction);
       await recordApiUsage({
-        model: MODEL_NAME,
+        model,
         agent_name: agentName,
         input_tokens: tokens.inputTokens,
         output_tokens: tokens.outputTokens,
@@ -94,18 +109,18 @@ async function runInteractionWithFailover(
     } catch (err) {
       lastError = err;
       const latencyMs = Date.now() - start;
-      const rateLimited = isRateLimitError(err);
+      const { isRateLimit, retryable } = isRetryableQuotaOrLoadError(err);
       await recordApiUsage({
-        model: MODEL_NAME,
+        model,
         agent_name: agentName,
         input_tokens: 0,
         output_tokens: 0,
         total_tokens: 0,
         key_slot: slot,
-        status_code: rateLimited ? 429 : 500,
+        status_code: isRateLimit ? 429 : 500,
         latency_ms: latencyMs,
       });
-      if (rateLimited && i + 1 < attempts.length) {
+      if (retryable && i + 1 < attempts.length) {
         continue;
       }
       throw err;
@@ -120,7 +135,7 @@ export async function runLogAnalyzerAgent(
   const startedAt = Date.now();
 
   const interaction = await runInteractionWithFailover('Agent 1: Log Analyzer', {
-    model: MODEL_NAME,
+    model: PRIMARY_MODEL,
     system_instruction:
       'You are Agent 1 (Log Analyzer) in an enterprise Commerce AIOps triage desk. ' +
       'Parse raw noisy application logs, identify the exact technical root cause, error category, affected component, severity, and 3-5 search keywords for SOP retrieval. ' +
@@ -130,7 +145,6 @@ export async function runLogAnalyzerAgent(
       `Error Signature: ${ticket.error_signature}\n` +
       `Duplicate Alerts Merged: ${ticket.duplicate_count}\n` +
       `Raw Logs:\n${ticket.raw_logs}`,
-    generation_config: { thinking_level: 'low' },
     store: false,
     response_format: {
       type: 'text',
@@ -235,7 +249,7 @@ export async function runSopRetrievalAgent(
     .join('\n---\n');
 
   const interaction = await runInteractionWithFailover('Agent 2: SOP Retrieval (RAG)', {
-    model: MODEL_NAME,
+    model: PRIMARY_MODEL,
     system_instruction:
       'You are Agent 2 (SOP Retrieval & Policy Classifier) in a Zero-Trust AIOps system. ' +
       'Match the incident diagnosis strictly against the retrieved SOP runbook passages provided below. ' +
@@ -249,7 +263,6 @@ export async function runSopRetrievalAgent(
       `- Root Cause: ${diagnosis.rootCause}\n` +
       `- Log Evidence: ${diagnosis.keyLogEvidence}\n\n` +
       `Retrieved SOP Runbook Candidates:\n${sopContext}`,
-    generation_config: { thinking_level: 'low' },
     store: false,
     response_format: {
       type: 'text',
@@ -455,17 +468,16 @@ export async function runRemediationAgent(
     `SOP Citation: ${sopMatch.sopCode} Page ${sopMatch.pageNumber} (${sopMatch.sectionRef})\n` +
     `Action ID: ${sopMatch.recommendedActionId}\n` +
     `Authorization: ${options?.approvedBy ? `HITL Approved by ${options.approvedBy}` : 'Pre-authorized SAFE SOP policy'}\n\n` +
-    `First call execute_remediation_action, then call verify_service_health, then summarize the verified recovery in 1-2 plain sentences.`;
+    `Call execute_remediation_action and verify_service_health, then summarize the verified recovery in 1-2 plain sentences.`;
 
   const systemInstruction =
-    'You are Agent 3 (Constrained Auto-Remediation Controller). Always call execute_remediation_action first and then verify_service_health before concluding.';
+    'You are Agent 3 (Constrained Auto-Remediation Controller). Call execute_remediation_action and verify_service_health in parallel in your first step if possible, then summarize concisely.';
 
   const turn1 = await runInteractionWithFailover('Agent 3: Remediation Tool Call', {
-    model: MODEL_NAME,
+    model: PRIMARY_MODEL,
     system_instruction: systemInstruction,
     input: userPrompt,
     tools,
-    generation_config: { thinking_level: 'low' },
     store: false,
   });
 
@@ -508,11 +520,10 @@ export async function runRemediationAgent(
     accumulatedSteps.push(...firstResults);
 
     const turn2 = await runInteractionWithFailover('Agent 3: Health Verification', {
-      model: MODEL_NAME,
+      model: PRIMARY_MODEL,
       system_instruction: systemInstruction,
       input: accumulatedSteps as Parameters<GoogleGenAI['interactions']['create']>[0]['input'],
       tools,
-      generation_config: { thinking_level: 'low' },
       store: false,
     });
 
@@ -547,7 +558,7 @@ export async function runRemediationAgent(
       }
 
       const turn3 = await runInteractionWithFailover('Agent 3: Final Summary', {
-        model: MODEL_NAME,
+        model: PRIMARY_MODEL,
         system_instruction: systemInstruction,
         input: [
           ...accumulatedSteps,
@@ -555,7 +566,6 @@ export async function runRemediationAgent(
           ...secondResults,
         ] as Parameters<GoogleGenAI['interactions']['create']>[0]['input'],
         tools,
-        generation_config: { thinking_level: 'low' },
         store: false,
       });
       finalSummary = turn3.output_text?.trim() || finalSummary;
@@ -669,11 +679,10 @@ export async function extractSopFromDocument(payload: {
   }
 
   const interaction = await runInteractionWithFailover('SOP Ingestion Parser', {
-    model: MODEL_NAME,
+    model: PRIMARY_MODEL,
     system_instruction:
       'Extract a structured AIOps SOP runbook entry from the uploaded document. Choose the closest matching recommended_action_id from the allowed list, or "escalate_l2" if manual escalation is required.',
     input: inputBlocks,
-    generation_config: { thinking_level: 'low' },
     store: false,
     response_format: {
       type: 'text',

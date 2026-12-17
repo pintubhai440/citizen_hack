@@ -145,10 +145,22 @@ export default function App() {
 
       upsertTicketInState(data.ticket);
       setSelectedTicketId(data.ticket.id);
-      await loadBootstrap();
+      setServices((prev) =>
+        prev.map((s) =>
+          s.id === serviceId
+            ? {
+                ...s,
+                status: data.ticket?.severity === 'P1_CRITICAL' ? 'down' : 'degraded',
+                active_fault_code: data.ticket?.error_signature ?? s.active_fault_code,
+              }
+            : s
+        )
+      );
 
       if (!duplicateMode && !data.deduplicated) {
         await runAgentPipeline(data.ticket.id);
+      } else {
+        await loadBootstrap();
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to trigger fault');
@@ -181,10 +193,11 @@ export default function App() {
       setActiveTab('triage');
       upsertTicketInState(data.ticket);
       setSelectedTicketId(data.ticket.id);
-      await loadBootstrap();
 
       if (!data.deduplicated) {
         await runAgentPipeline(data.ticket.id);
+      } else {
+        await loadBootstrap();
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Custom alert ingest failed');
