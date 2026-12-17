@@ -1,0 +1,6 @@
+{
+  "name": "ShiftLeft AIOps",
+  "description": "Multi-agent AIOps triage desk that diagnoses system failures from logs, retrieves exact SOP runbooks, and auto-remediates safe incidents within strict governance guardrails.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
